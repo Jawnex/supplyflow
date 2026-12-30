@@ -1,0 +1,9 @@
+# SupplyFlow demo 本地运行时与凭据，不纳入公开工程资产
+.env
+runtime/
+reports/
+fixtures/*.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

@@ -1,0 +1,353 @@
+{
+  "name": "SupplyFlow 采购到货提醒（演示·独立重建）",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "node-manual-trigger",
+      "name": "手动触发",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -700,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "feishuBaseAppToken",
+              "value": "={{ $env.FEISHU_TEST_BASE_APP_TOKEN }}",
+              "type": "string"
+            },
+            {
+              "id": "a2",
+              "name": "tableProcurement",
+              "value": "={{ $env.FEISHU_TABLE_PROCUREMENT }}",
+              "type": "string"
+            },
+            {
+              "id": "a3",
+              "name": "notifyWebhook",
+              "value": "={{ $env.SUPPLYFLOW_NOTIFY_WEBHOOK }}",
+              "type": "string"
+            },
+            {
+              "id": "a4",
+              "name": "runDay",
+              "value": "={{ $now.format('yyyy-MM-dd') }}",
+              "type": "string"
+            },
+            {
+              "id": "a5",
+              "name": "notifyStatePath",
+              "value": "={{ $env.SUPPLYFLOW_NOTIFY_STATE }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-config",
+      "name": "运行配置（来自环境变量，不硬编码凭据）",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ app_id: $env.FEISHU_APP_ID, app_secret: $env.FEISHU_APP_SECRET }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-token",
+      "name": "获取 tenant_access_token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -260,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://open.feishu.cn/open-apis/bitable/v1/apps/{{ $('运行配置（来自环境变量，不硬编码凭据）').item.json.feishuBaseAppToken }}/tables/{{ $('运行配置（来自环境变量，不硬编码凭据）').item.json.tableProcurement }}/records/search?page_size=100",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('获取 tenant_access_token').item.json.tenant_access_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-read-base",
+      "name": "读取采购任务台账",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -40,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 与 scripts/rules.py 同一口径的分类逻辑（独立重建，互斥优先级：异常>逾期>今日>临期）\nconst DUE_SOON_DAYS = 2;\nconst runDay = $('运行配置（来自环境变量，不硬编码凭据）').item.json.runDay;\nconst today = new Date(runDay + 'T00:00:00');\nconst resp = $input.first().json;\nif (resp.code !== 0) throw new Error('读取台账失败: ' + resp.code + ' ' + resp.msg);\nconst items = (resp.data && resp.data.items) || [];\nfunction parseDate(v) {\n  if (v == null) return null;\n  if (typeof v === 'number' && v > 1e11) { // bitable v1 日期字段为毫秒时间戳（2026-12-30 实测），本地时区转 YYYY-MM-DD 与 Python 口径一致\n    const d = new Date(v);\n    if (isNaN(d.getTime())) return null;\n    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');\n  }\n  const s = String(v).trim();\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) return null;\n  const d = new Date(s + 'T00:00:00');\n  return isNaN(d.getTime()) ? null : s;\n}\nfunction fieldOf(f, k) {\n  const v = f[k];\n  if (Array.isArray(v) && v.length && typeof v[0] === 'object') return v[0].text || v[0].name || '';\n  return v;\n}\nconst results = items.map(rec => {\n  const f = rec.fields || {};\n  const r = { record_id: rec.record_id, task_no: String(fieldOf(f, '任务编号') || ''),\n    title: String(fieldOf(f, '采购事项') || ''), owner: String(fieldOf(f, '负责人') || ''),\n    status: String(fieldOf(f, '任务状态') || '').trim(), expected_date: null,\n    event: 'NORMAL', notify: false, anomaly_reason: '' };\n  if (r.status === '已完成') { r.event = 'COMPLETED'; return r; }\n  if (r.status === '已取消') { r.event = 'CANCELLED'; return r; }\n  if (r.status !== '待处理' && r.status !== '处理中') { r.event = 'BAD_DATE'; r.notify = true; r.anomaly_reason = '非法任务状态: ' + r.status; return r; }\n  const raw = fieldOf(f, '预计到货日期');\n  if (raw == null || String(raw).trim() === '') { r.event = 'MISSING_DATE'; r.notify = true; r.anomaly_reason = '预计到货日期缺失'; return r; }\n  const parsed = parseDate(raw);\n  if (!parsed) { r.event = 'BAD_DATE'; r.notify = true; r.anomaly_reason = '日期格式非法: ' + String(raw) + '（需 YYYY-MM-DD）'; return r; }\n  r.expected_date = parsed;\n  if (!r.owner) { r.event = 'MISSING_OWNER'; r.notify = true; r.anomaly_reason = '负责人缺失'; return r; }\n  const days = Math.round((new Date(parsed + 'T00:00:00') - today) / 86400000);\n  if (days < 0) { r.event = 'OVERDUE'; r.notify = true; }\n  else if (days === 0) { r.event = 'ARRIVING_TODAY'; r.notify = true; }\n  else if (days <= DUE_SOON_DAYS) { r.event = 'DUE_SOON'; r.notify = true; }\n  return r;\n});\nreturn results.map(r => ({ json: r }));"
+      },
+      "id": "node-classify",
+      "name": "规则分类（与 Python 同口径）",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        180,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// 共享去重（与 Python notify_state.jsonl 同一存储）+ 按负责人分组\nconst runDay = $('运行配置（来自环境变量，不硬编码凭据）').item.json.runDay;\n// fs 直读共享状态文件（与 Python notify 同构；NODE_FUNCTION_ALLOW_BUILTIN=fs）\nconst stateRaw = (() => { try { return require('fs').readFileSync($('运行配置（来自环境变量，不硬编码凭据）').item.json.notifyStatePath, 'utf8'); } catch (e) { return ''; } })().trim();\nconst sent = {};\nfor (const line of stateRaw.split('\\n')) {\n  if (!line.trim()) continue;\n  try { const r = JSON.parse(line); if (r.status === 'sent') sent[r.event_key] = r; } catch (e) { /* 忽略坏行 */ }\n}\nconst items = $input.all().map(i => i.json).filter(r => r.notify);\nconst groups = {};\nconst skipped = [];\nfor (const r of items) {\n  const key = r.task_no + '|' + r.event + '|' + (r.expected_date || 'NA');\n  if (sent[key] && sent[key].sent_day === runDay) { skipped.push(r.task_no); continue; }\n  const owner = r.owner || '（负责人缺失，待人工认领）';\n  (groups[owner] = groups[owner] || []).push({ r, key });\n}\nconst out = [];\nfor (const [owner, arr] of Object.entries(groups)) {\n  const label = { OVERDUE: '已逾期', ARRIVING_TODAY: '今日到货', DUE_SOON: '临期' };\n  const lines = arr.map(({ r }) => {\n    const tag = label[r.event] || r.anomaly_reason;\n    const dp = r.expected_date ? `，预计 ${r.expected_date}` : '';\n    return `- [${r.task_no}] ${r.title}（${r.status}）${tag}${dp}`;\n  });\n  out.push({ owner, content: `【SupplyFlow 采购提醒｜${owner}】\\n${lines.join('\\n')}`,\n    event_keys: arr.map(x => x.key), task_nos: arr.map(x => x.r.task_no),\n    record_ids: arr.map(x => x.r.record_id) });\n}\nreturn [{ json: { groups: out, skipped_task_nos: skipped, run_day: runDay } }];"
+      },
+      "id": "node-dedup-group",
+      "name": "去重与按负责人分组（共享状态）",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        620,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// 展开分组为多条消息项\nconst groups = $input.first().json.groups || [];\nreturn groups.map(g => ({ json: g }));"
+      },
+      "id": "node-split",
+      "name": "展开通知分组",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('运行配置（来自环境变量，不硬编码凭据）').item.json.notifyWebhook }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: 'text', content: { text: $json.content } }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true,
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "node-send-webhook",
+      "name": "发送测试群机器人消息",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// 记录发送结果：共享去重状态写入 + 结构化执行统计（fs 需 NODE_FUNCTION_ALLOW_BUILTIN=fs）\nconst fs = require('fs');\nconst cfg = $('运行配置（来自环境变量，不硬编码凭据）').item.json;\nconst runId = $execution.id;\nconst groups = $('去重与按负责人分组（共享状态）').first().json.groups;\nconst inputs = groups;\nconst sentRows = [], failedRows = [];\nfor (let i = 0; i < $input.all().length; i++) {\n  const item = $input.all()[i].json;\n  const src = inputs[i] || {};\n  // 飞书 webhook 业务失败时 HTTP 仍为 200（关键词不符 code=19024，2026-12-30 实测），\n  // 必须校验 body.code，否则假阳性 sent 会污染共享去重状态\n  const bizCode = (item.body && typeof item.body === 'object') ? (item.body.code ?? 0) : 0;\n  const bizMsg = (item.body && typeof item.body === 'object' && item.body.msg) ? String(item.body.msg) : '';\n  const status = (item.statusCode === 200 && bizCode === 0) ? 'sent' : 'failed';\n  const row = { owner: src.owner, status, task_nos: src.task_nos || [],\n    attempts: [{ attempt: 1, status: item.statusCode, biz_code: bizCode || undefined }] };\n  row.biz_msg = bizMsg;\n  (status === 'sent' ? sentRows : failedRows).push(row);\n  if (status === 'sent' && cfg.notifyStatePath) {\n    for (const k of (src.event_keys || [])) {\n      fs.appendFileSync(cfg.notifyStatePath, JSON.stringify({\n        run_id: String(runId), event_key: k, owner: src.owner,\n        task_nos: src.task_nos, status: 'sent', channel: 'n8n-workflow',\n        sent_at: new Date().toISOString(), sent_day: cfg.runDay,\n        attempts: row.attempts }) + '\\n');\n    }\n  }\n}\nconst skipped = $('去重与按负责人分组（共享状态）').first().json.skipped_task_nos;\n// bitable v1 日期字段只接受毫秒时间戳数字（ISO 字符串报 DatetimeFieldConvFail 1254064，2026-12-30 实测）\nconst now = Date.now();\nconst rows = sentRows.concat(failedRows).map(r => ({\n  '执行编号': String(runId) + '-' + r.owner,\n  '任务编号': (r.task_nos || []).join('、'),\n  '事件类型': 'NOTIFY', '执行结果': r.status, '通知状态': r.status,\n  '执行时间': now, '异常原因': r.status === 'sent' ? '' : (r.biz_msg ? '业务失败: ' + r.biz_msg : '发送失败，见本地执行记录') }));\nreturn [{ json: { run_id: String(runId), run_day: cfg.runDay,\n  sent: sentRows.length, failed: failedRows.length,\n  dedup_skipped: skipped.length, skipped_task_nos: skipped,\n  rows, detail: sentRows.concat(failedRows) } }];"
+      },
+      "id": "node-record",
+      "name": "执行记录与统计",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://open.feishu.cn/open-apis/bitable/v1/apps/{{ $('运行配置（来自环境变量，不硬编码凭据）').item.json.feishuBaseAppToken }}/tables/{{ $env.FEISHU_TABLE_EXEC_LOG }}/records/batch_create",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('获取 tenant_access_token').item.json.tenant_access_token }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ records: $json.rows.map(r => ({ fields: r })) }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true,
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "node-write-execlog",
+      "name": "写回执行记录（失败不阻塞）",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1500,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "手动触发": {
+      "main": [
+        [
+          {
+            "node": "运行配置（来自环境变量，不硬编码凭据）",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "运行配置（来自环境变量，不硬编码凭据）": {
+      "main": [
+        [
+          {
+            "node": "获取 tenant_access_token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "获取 tenant_access_token": {
+      "main": [
+        [
+          {
+            "node": "读取采购任务台账",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "读取采购任务台账": {
+      "main": [
+        [
+          {
+            "node": "规则分类（与 Python 同口径）",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "规则分类（与 Python 同口径）": {
+      "main": [
+        [
+          {
+            "node": "去重与按负责人分组（共享状态）",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "去重与按负责人分组（共享状态）": {
+      "main": [
+        [
+          {
+            "node": "展开通知分组",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "展开通知分组": {
+      "main": [
+        [
+          {
+            "node": "发送测试群机器人消息",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "发送测试群机器人消息": {
+      "main": [
+        [
+          {
+            "node": "执行记录与统计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "执行记录与统计": {
+      "main": [
+        [
+          {
+            "node": "写回执行记录（失败不阻塞）",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "meta": {
+    "instanceId": "supplyflow-demo-local"
+  },
+  "active": false,
+  "versionId": "demo-v2",
+  "id": "supplyflow-procurement-reminder-demo"
+}
